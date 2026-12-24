@@ -21,7 +21,11 @@ Examples:
 - `01KT83FNVYN5ZEJH2S30KE022P__01__ph1a2b3c.jpg`
 - `TEMP-3DF-20261225-9K2A__01__ph9f8e7d.jpg`
 
-If a photo is deleted in the app, the app deletes that file in Dropbox only when this app uploaded it. Files the app did not upload are left alone. Reordering or replacing a photo renames or replaces only the app's own file.
+Photos already in the folder from the previous app, named `<SKU>.jpg` or `<SKU>_<N>.jpg`, are recognised by SKU and content hash. A match is treated as already uploaded and left unchanged: the app does not rename, re-upload, or take ownership of that file. New photos for the same SKU keep the `<SKU>__<NN>__<photoId>.jpg` format and continue the order.
+
+If a photo is deleted in the app, the app deletes that file in Dropbox only when this app uploaded it. Files the app did not upload, including the earlier `<SKU>.jpg` / `<SKU>_<N>.jpg` exports, are left alone. Reordering or replacing a photo renames or replaces only the app's own file.
+
+If Dropbox cannot list the folder, the app uploads nothing on that pass, shows the error on the Uploads screen, and retries later.
 
 ## Dropbox setup (once)
 

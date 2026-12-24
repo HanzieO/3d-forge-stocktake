@@ -28,6 +28,8 @@
   let uploadLoopRunning = false;
   let addFormState = emptyAddForm();
   let editingProductId = null;
+  let lastQueueError = '';
+  let retryAfterUntil = 0;
 
   function emptyAddForm() {
     return {
@@ -256,6 +258,40 @@
     const base = String(filename || '').replace(/\.jpg$/i, '');
     const skuPart = base.split('__')[0] || '';
     return skuPart.replace(/%([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  }
+
+  function legacyCleanSku(sku) {
+    return String(sku || 'UNKNOWN_SKU').replace(/[^a-zA-Z0-9._-]/g, '_');
+  }
+
+  function escapeRegExp(text) {
+    return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function knownSkus() {
+    const skus = [];
+    allProducts().forEach((p) => (p.variants || []).forEach((v) => { if (v.sku) skus.push(v.sku); }));
+    Object.keys(photosBySku).forEach((sku) => { if (sku && !skus.includes(sku)) skus.push(sku); });
+    return skus;
+  }
+
+  function isNewFormatFilename(filename) {
+    return String(filename || '').includes('__');
+  }
+
+  function fileMatchesSku(filename, sku) {
+    const name = String(filename || '');
+    if (isNewFormatFilename(name)) return decodeSkuFromFilename(name) === sku;
+    const base = name.replace(/\.jpe?g$/i, '');
+    const clean = legacyCleanSku(sku);
+    if (base === clean) return true;
+    if (!new RegExp('^' + escapeRegExp(clean) + '_\\d+$').test(base)) return false;
+    const claimedByOtherSku = knownSkus().some((other) => other !== sku && legacyCleanSku(other) === base);
+    return !claimedByOtherSku;
+  }
+
+  function isLegacyFilenameForSku(filename, sku) {
+    return !isNewFormatFilename(filename) && fileMatchesSku(filename, sku);
   }
 
   function encodePhotoId(id) {
@@ -1407,7 +1443,13 @@
       const filename = getPhotoExportFilename(sku, i, arr.length, photo.id);
       const row = uploadState[photo.id] || { photoId: photo.id, sku, status: 'local', attempts: 0 };
       const desiredPath = normalizeFolder(settings.folderPath) + '/' + filename;
-      if (row.status === 'uploaded' && row.dropboxPath && row.dropboxPath !== desiredPath) {
+      if (row.adoptedLegacy) {
+        row.sku = sku;
+        row.status = 'uploaded';
+        await saveUploadRow(row);
+        continue;
+      }
+      if (row.status === 'uploaded' && row.dropboxPath && row.dropboxPath !== desiredPath && ownedFiles[row.dropboxPath]) {
         await savePendingOp({ id: 'move-' + photo.id, type: 'move', from: row.dropboxPath, to: desiredPath, photoId: photo.id, contentHash: row.contentHash });
       }
       row.filename = filename;
@@ -1424,7 +1466,7 @@
           photo.contentHash = await DropboxStocktake.dropboxContentHash(dataUrlToUint8Array(photo.dataUrl));
         }
         const row = uploadState[photo.id];
-        if (!row || row.status !== 'uploaded') await queuePhotoUpload(sku, photo);
+        if (!row || (row.status !== 'uploaded' && !row.adoptedLegacy)) await queuePhotoUpload(sku, photo);
       }
       await savePhotosForSku(sku);
       await syncSkuFilenames(sku);
@@ -1435,10 +1477,20 @@
   }
 
   function retryUploads() {
+    retryAfterUntil = 0;
     Object.keys(uploadState).forEach((id) => {
       if (uploadState[id].status === 'failed') uploadState[id].status = 'waiting';
     });
     processUploadQueue();
+  }
+
+  function noteQueueError(err) {
+    const retryMs = (err && err.retryAfterMs) || 0;
+    if (retryMs) retryAfterUntil = Date.now() + retryMs;
+    else if (err && err.status === 429) retryAfterUntil = Date.now() + 60000;
+    lastQueueError = (err && err.message) ? err.message : String(err || 'Upload pass stopped');
+    if (retryMs) lastQueueError += ' Retry after ' + Math.ceil(retryMs / 1000) + 's.';
+    else if (err && err.status === 429) lastQueueError += ' Retry after 60s.';
   }
 
   async function processUploadQueue() {
@@ -1447,9 +1499,15 @@
     try {
       if (!isDropboxReady()) return;
       if (!navigator.onLine) return;
+      if (retryAfterUntil && Date.now() < retryAfterUntil) return;
       const client = getClient();
       const folder = normalizeFolder(settings.folderPath);
-      await client.ensureFolder(folder);
+      try {
+        await client.ensureFolder(folder);
+      } catch (e) {
+        noteQueueError(e);
+        return;
+      }
 
       for (const op of pendingOps.slice()) {
         try {
@@ -1491,7 +1549,13 @@
       }
 
       let listing = [];
-      try { listing = await client.listFolder(folder); } catch (e) { listing = []; }
+      try {
+        listing = await client.listFolder(folder);
+        lastQueueError = '';
+      } catch (e) {
+        noteQueueError(e);
+        return;
+      }
 
       for (const sku of Object.keys(photosBySku)) {
         const arr = photosBySku[sku] || [];
@@ -1500,7 +1564,7 @@
           const filename = getPhotoExportFilename(sku, i, arr.length, photo.id);
           const path = folder + '/' + filename;
           let row = uploadState[photo.id] || { photoId: photo.id, sku, status: 'waiting', attempts: 0 };
-          if (row.status === 'uploaded' && row.dropboxPath === path) continue;
+          if (row.status === 'uploaded' && (row.adoptedLegacy || row.dropboxPath === path)) continue;
           row.status = 'uploading';
           row.filename = filename;
           await saveUploadRow(row);
@@ -1509,14 +1573,18 @@
             const bytes = dataUrlToUint8Array(photo.dataUrl);
             const hash = photo.contentHash || await DropboxStocktake.dropboxContentHash(bytes);
             photo.contentHash = hash;
-            const sameHash = listing.find((f) => f['.tag'] === 'file' && f.content_hash === hash && decodeSkuFromFilename(f.name) === sku);
+            const sameHash = listing.find((f) => f['.tag'] === 'file' && f.content_hash === hash && fileMatchesSku(f.name, sku));
             if (sameHash) {
+              const matchedName = sameHash.name || '';
+              const legacy = isLegacyFilenameForSku(matchedName, sku);
               row.status = 'uploaded';
-              row.dropboxPath = sameHash.path_display || (folder + '/' + sameHash.name);
+              row.dropboxPath = sameHash.path_display || (folder + '/' + matchedName);
               row.contentHash = hash;
               row.lastError = '';
+              row.adoptedLegacy = legacy;
+              if (legacy) row.filename = matchedName;
               await saveUploadRow(row);
-              await saveOwnedFile({ path: row.dropboxPath, photoId: photo.id, contentHash: hash, sku });
+              if (!legacy) await saveOwnedFile({ path: row.dropboxPath, photoId: photo.id, contentHash: hash, sku });
               continue;
             }
             const existing = listing.find((f) => f.name === filename);
@@ -1549,7 +1617,7 @@
         }
       }
     } catch (e) {
-      console.warn(e);
+      noteQueueError(e);
     } finally {
       uploadLoopRunning = false;
       refreshAll();
@@ -1566,13 +1634,16 @@
     const counts = uploadCounts();
     document.getElementById('uploadSummary').textContent =
       (isDropboxReady() ? (settings.mockDropbox ? 'Mock Dropbox connected. ' : 'Dropbox connected. ') : 'Dropbox not connected — photos stay on this phone. ') +
-      counts.uploaded + ' uploaded, ' + (counts.waiting + counts.local) + ' waiting, ' + counts.failed + ' failed. Folder: ' + normalizeFolder(settings.folderPath);
+      counts.uploaded + ' uploaded, ' + (counts.waiting + counts.local) + ' waiting, ' + counts.failed + ' failed. Folder: ' + normalizeFolder(settings.folderPath) +
+      (lastQueueError ? ' Last error: ' + lastQueueError : '');
+    document.getElementById('uploadSummary').className = lastQueueError ? 'error-box' : 'ok-box';
     const rows = [];
     Object.keys(photosBySku).sort().forEach((sku) => {
       (photosBySku[sku] || []).forEach((ph, idx) => {
         const st = photoStatusLabel(ph.id);
         const row = uploadState[ph.id] || {};
-        rows.push('<div class="upload-row"><div><strong>' + escapeHtml(sku) + '</strong><div class="photo-thumb-meta">' + escapeHtml(photoFilenameFor(sku, idx)) + '</div>' +
+        const shownName = (row.adoptedLegacy && row.filename) ? row.filename : photoFilenameFor(sku, idx);
+        rows.push('<div class="upload-row"><div><strong>' + escapeHtml(sku) + '</strong><div class="photo-thumb-meta">' + escapeHtml(shownName) + '</div>' +
           (row.lastError ? '<div class="error-box">' + escapeHtml(row.lastError) + '</div>' : '') +
           '</div><div class="photo-status ' + st.cls + '">' + st.text + '</div></div>');
       });
@@ -1665,7 +1736,7 @@
     exportShopifyProductsCSV, exportShopifyInventoryCSV, exportChangedOnlyCSV, exportDiscrepanciesCSV, exportAddedProductsCSV,
     exportSessionBackupJSON, resetAllEdits, openAddProductScreen, openEditProduct, addAnotherColour, saveAddProduct, deleteCustomProduct,
     openUploadScreen, openSettingsScreen, saveSettings, connectDropbox, disconnectDropbox, retryUploads, enqueueExistingPhotos,
-    decodeSkuFromFilename, getPhotoExportFilename
+    decodeSkuFromFilename, getPhotoExportFilename, fileMatchesSku, processUploadQueue
   });
 
   (async function init() {

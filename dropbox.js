@@ -1,5 +1,7 @@
 /* Dropbox client for the stock-take app.
-   Real mode: PKCE OAuth, no app secret, CORS-safe API calls.
+   Real mode: PKCE OAuth, no app secret.
+   Browsers may use the standard Dropbox HTTP form: Authorization header,
+   JSON RPC bodies, and Dropbox-API-Arg + application/octet-stream uploads.
    Mock mode: local fake used for testing without a Dropbox login. */
 (function (global) {
   const TOKEN_URL = 'https://api.dropboxapi.com/oauth2/token';
@@ -8,6 +10,7 @@
   const CONTENT = 'https://content.dropboxapi.com/2';
   const SCOPES = ['files.metadata.read', 'files.content.write'];
   const MOCK_KEY = '3dforge_dropbox_mock_v1';
+  const MOCK_CTRL = '3dforge_dropbox_mock_ctrl_v1';
 
   function b64url(bytes) {
     let s = '';
@@ -48,12 +51,19 @@
     return b64url(digest);
   }
 
-  function corsUrl(base, argObj, token) {
-    const url = new URL(base);
-    if (argObj !== undefined) url.searchParams.set('arg', JSON.stringify(argObj));
-    if (token) url.searchParams.set('authorization', 'Bearer ' + token);
-    url.searchParams.set('reject_cors_preflight', 'true');
-    return url.toString();
+  function headerSafeJson(obj) {
+    return JSON.stringify(obj).replace(/[\u007f-\uffff]/g, (ch) =>
+      '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0')
+    );
+  }
+
+  function retryAfterMs(res) {
+    const raw = res.headers && res.headers.get ? res.headers.get('Retry-After') : null;
+    if (!raw) return 0;
+    const secs = Number(raw);
+    if (!Number.isNaN(secs)) return Math.max(0, secs * 1000);
+    const when = Date.parse(raw);
+    return Number.isNaN(when) ? 0 : Math.max(0, when - Date.now());
   }
 
   async function parseDropboxResponse(res) {
@@ -64,9 +74,18 @@
       const err = new Error((json && (json.error_summary || json.error_description || json.error)) || ('Dropbox HTTP ' + res.status));
       err.status = res.status;
       err.body = json;
+      err.retryAfterMs = retryAfterMs(res);
       throw err;
     }
     return json;
+  }
+
+  function isNotFoundError(err) {
+    if (!err) return false;
+    const summary = String(err.message || '');
+    const body = err.body || {};
+    const tag = body.error && (body.error['.tag'] || (body.error.path && body.error.path['.tag']));
+    return err.status === 409 && (/not_found/.test(summary) || tag === 'not_found' || (body.error && body.error.path && body.error.path['.tag'] === 'not_found'));
   }
 
   function loadMock() {
@@ -81,6 +100,24 @@
     localStorage.setItem(MOCK_KEY, JSON.stringify(state));
   }
 
+  function loadCtrl() {
+    try {
+      return Object.assign({ uploads: 0, moves: 0, deletes: 0, lists: 0, creates: 0, failList: null, failListRetryAfterMs: 0 }, JSON.parse(localStorage.getItem(MOCK_CTRL) || '{}'));
+    } catch (e) {
+      return { uploads: 0, moves: 0, deletes: 0, lists: 0, creates: 0, failList: null, failListRetryAfterMs: 0 };
+    }
+  }
+
+  function saveCtrl(ctrl) {
+    localStorage.setItem(MOCK_CTRL, JSON.stringify(ctrl));
+  }
+
+  function bump(field) {
+    const ctrl = loadCtrl();
+    ctrl[field] = (ctrl[field] || 0) + 1;
+    saveCtrl(ctrl);
+  }
+
   function mockNorm(path) {
     let p = String(path || '').trim();
     if (!p.startsWith('/')) p = '/' + p;
@@ -90,19 +127,56 @@
 
   const MockDropbox = {
     isMock: true,
-    reset() { saveMock({ folders: { '/': true }, files: {} }); },
+    reset() {
+      saveMock({ folders: { '/': true }, files: {} });
+      saveCtrl({ uploads: 0, moves: 0, deletes: 0, lists: 0, creates: 0, failList: null, failListRetryAfterMs: 0 });
+    },
     snapshot() { return loadMock(); },
+    stats() { return loadCtrl(); },
+    setFailList(message, retryAfterMs) {
+      const ctrl = loadCtrl();
+      ctrl.failList = message || 'list failed';
+      ctrl.failListRetryAfterMs = retryAfterMs || 0;
+      saveCtrl(ctrl);
+    },
+    clearFailList() {
+      const ctrl = loadCtrl();
+      ctrl.failList = null;
+      ctrl.failListRetryAfterMs = 0;
+      saveCtrl(ctrl);
+    },
+    async seedFile(path, bytes) {
+      const state = loadMock();
+      const p = mockNorm(path);
+      const parent = p.slice(0, p.lastIndexOf('/')) || '/';
+      const parts = parent.split('/').filter(Boolean);
+      let cur = '';
+      parts.forEach((part) => { cur += '/' + part; state.folders[cur] = true; });
+      const hash = await dropboxContentHash(bytes);
+      state.files[p] = { content_hash: hash, size: bytes.length, rev: 'seed' };
+      saveMock(state);
+      return hash;
+    },
     async ensureFolder(path) {
       const state = loadMock();
       const parts = mockNorm(path).split('/').filter(Boolean);
       let cur = '';
       parts.forEach((part) => {
         cur += '/' + part;
+        if (!state.folders[cur]) bump('creates');
         state.folders[cur] = true;
       });
       saveMock(state);
     },
     async listFolder(path) {
+      bump('lists');
+      const ctrl = loadCtrl();
+      if (ctrl.failList) {
+        const err = new Error(ctrl.failList);
+        err.status = /429/.test(ctrl.failList) ? 429 : 503;
+        err.retryAfterMs = ctrl.failListRetryAfterMs || 0;
+        throw err;
+      }
       const state = loadMock();
       const folder = mockNorm(path);
       if (!state.folders[folder] && folder !== '/') {
@@ -146,6 +220,7 @@
       throw err;
     },
     async upload(path, bytes, mode) {
+      bump('uploads');
       const state = loadMock();
       const p = mockNorm(path);
       const parent = p.slice(0, p.lastIndexOf('/')) || '/';
@@ -167,11 +242,12 @@
         }
       }
       const rev = Math.random().toString(16).slice(2, 12);
-      state.files[p] = { content_hash: hash, size: bytes.length, rev }; 
+      state.files[p] = { content_hash: hash, size: bytes.length, rev };
       saveMock(state);
       return { name: p.split('/').pop(), path_display: p, content_hash: hash, size: bytes.length, rev };
     },
     async move(fromPath, toPath) {
+      bump('moves');
       const state = loadMock();
       const from = mockNorm(fromPath);
       const to = mockNorm(toPath);
@@ -191,6 +267,7 @@
       return { metadata: { path_display: to, content_hash: state.files[to].content_hash } };
     },
     async delete(path) {
+      bump('deletes');
       const state = loadMock();
       const p = mockNorm(path);
       if (!state.files[p]) {
@@ -208,10 +285,13 @@
   function createRealClient(getToken) {
     async function rpc(route, arg) {
       const token = await getToken();
-      const res = await fetch(corsUrl(API + route, arg, token), {
+      const res = await fetch(API + route, {
         method: 'POST',
-        headers: { 'Content-Type': 'text/plain; charset=dropbox-cors-hack' },
-        body: arg === undefined ? '' : JSON.stringify(arg)
+        headers: {
+          Authorization: 'Bearer ' + token,
+          'Content-Type': 'application/json'
+        },
+        body: arg === undefined ? 'null' : JSON.stringify(arg)
       });
       return parseDropboxResponse(res);
     }
@@ -226,6 +306,7 @@
           try {
             await rpc('/files/get_metadata', { path: cur });
           } catch (e) {
+            if (!isNotFoundError(e)) throw e;
             await rpc('/files/create_folder_v2', { path: cur, autorename: false });
           }
         }
@@ -254,9 +335,13 @@
           strict_conflict: true,
           content_hash: hash
         };
-        const res = await fetch(corsUrl(CONTENT + '/files/upload', arg, token), {
+        const res = await fetch(CONTENT + '/files/upload', {
           method: 'POST',
-          headers: { 'Content-Type': 'text/plain; charset=dropbox-cors-hack' },
+          headers: {
+            Authorization: 'Bearer ' + token,
+            'Content-Type': 'application/octet-stream',
+            'Dropbox-API-Arg': headerSafeJson(arg)
+          },
           body: bytes
         });
         return parseDropboxResponse(res);
@@ -266,7 +351,7 @@
           from_path: mockNorm(fromPath),
           to_path: mockNorm(toPath),
           autorename: false,
-          allow_shared_folder: false
+          allow_ownership_transfer: false
         });
       },
       async delete(path) {
@@ -337,9 +422,9 @@
 
   async function revokeToken(token) {
     try {
-      await fetch(corsUrl(API + '/auth/token/revoke', undefined, token), {
+      await fetch(API + '/auth/token/revoke', {
         method: 'POST',
-        headers: { 'Content-Type': 'text/plain; charset=dropbox-cors-hack' }
+        headers: { Authorization: 'Bearer ' + token }
       });
     } catch (e) {}
   }
@@ -353,6 +438,7 @@
     refreshAccessToken,
     revokeToken,
     dropboxContentHash,
-    sha256Hex
+    sha256Hex,
+    isNotFoundError
   };
 })(window);
